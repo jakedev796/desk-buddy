@@ -316,6 +316,77 @@ class WifiSetup(unittest.TestCase):
         self.assertRegex(self.w.windows_posix_tz(), r"^STD-?\d")
 
 
+class HookForms(unittest.TestCase):
+    """Hook forms across platforms: Windows writes exec form (plain `curl`, no shell) and upgrades older forms
+    of ours; a Mac keeps writing the shell form but leaves exec form alone, since it runs there too."""
+    EVENTS = 11
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="deskbuddy-hooks-")
+        self.cfg = os.path.join(self.home, ".claude"); os.makedirs(self.cfg)
+        self.path = os.path.join(self.cfg, "settings.json")
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def write(self, data):
+        with open(self.path, "w", encoding="utf-8") as f: json.dump(data, f)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f: return json.load(f)
+
+    def install(self, platform, *args):
+        return run_install_hooks(self.home, "--config-dir", self.cfg, *args, platform=platform)
+
+    def our_hooks(self):
+        return [h for gs in self.read()["hooks"].values() for g in gs for h in g["hooks"]
+                if "127.0.0.1:47823/" in h.get("command", "") + " ".join(h.get("args", []))]
+
+    def test_windows_writes_plain_curl_in_exec_form(self):
+        self.install("win32")
+        hooks = self.our_hooks()
+        self.assertEqual(len(hooks), self.EVENTS)
+        for h in hooks:
+            self.assertEqual(h["command"], "curl")
+            self.assertIn("--noproxy", h["args"])
+            self.assertTrue(h["async"])
+
+    def test_windows_upgrades_the_old_shell_hook_and_keeps_other_hooks(self):
+        self.install("darwin")                                     # old form everywhere...
+        s = self.read()
+        s["hooks"]["Stop"][0]["hooks"].insert(0, {"type": "command", "command": "echo mine"})   # ...sharing a group
+        self.write(s)
+        out = self.install("win32")
+        self.assertIn("Updated to the current form", out)
+        self.assertNotIn("Added", out)
+        self.assertEqual([h["command"] for h in self.our_hooks()], ["curl"] * self.EVENTS)
+        self.assertEqual(self.read()["hooks"]["Stop"][0]["hooks"][0], {"type": "command", "command": "echo mine"})
+        self.assertIn("Nothing to change", self.install("win32"))
+
+    def test_a_mac_leaves_windows_exec_form_alone(self):
+        self.install("win32")
+        before = self.read()
+        self.assertIn("Nothing to change", self.install("darwin"))
+        self.assertEqual(self.read()["hooks"], before["hooks"])
+
+    def test_curl_exe_from_an_earlier_build_becomes_plain_curl_on_both(self):
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform):
+                self.install("win32")
+                s = self.read()
+                for gs in s["hooks"].values():
+                    for g in gs:
+                        for h in g["hooks"]: h["command"] = "curl.exe"
+                self.write(s)
+                self.assertIn("Updated to the current form", self.install(platform))
+                self.assertEqual([h["command"] for h in self.our_hooks()], ["curl"] * self.EVENTS)
+                self.install(platform, "--uninstall")
+
+    def test_uninstall_removes_every_form(self):
+        self.install("darwin")
+        self.install("win32")
+        self.install("win32", "--uninstall")
+        self.assertNotIn("hooks", self.read())
+
+
 @unittest.skipUnless(ON_WINDOWS, "the Windows install")
 class WindowsInstallHooks(unittest.TestCase):
     OTHER = {"model": "opus", "note": "Lump’s settings 🎉", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
@@ -337,7 +408,10 @@ class WindowsInstallHooks(unittest.TestCase):
         run_install_hooks(self.home, "--config-dir", self.cfg)
         s = self.read()
         self.assertEqual(len(s["hooks"]["Stop"]), 2)
-        self.assertEqual(s["hooks"]["Stop"][1]["hooks"][0]["command"], self.mac_hook())
+        hook = s["hooks"]["Stop"][1]["hooks"][0]
+        self.assertEqual(hook["command"], "curl")                         # exec form: no shell, Git Bash or not
+        self.assertIn("http://127.0.0.1:47823/hook", hook["args"])
+        self.assertTrue(hook["async"])
         self.assertRegex(s["statusLine"]["command"], r"^\S+\.exe -I \S+/\.desk-buddy/statusline\.py$")
         self.assertNotIn("\\", s["statusLine"]["command"])
         self.assertTrue(os.path.exists(os.path.join(self.home, ".desk-buddy", "statusline.py")))
@@ -355,12 +429,17 @@ class WindowsInstallHooks(unittest.TestCase):
         run_install_hooks(self.home, "--config-dir", self.cfg, "--uninstall")
         self.assertEqual(self.read()["statusLine"]["command"], 'bash "$HOME/.claude/coralline/statusline.sh"')
 
-    def test_a_settings_file_shared_with_a_mac_needs_no_changes(self):
+    def test_a_settings_file_shared_with_a_mac_gets_hooks_that_work_on_both(self):
+        """The Mac's shell-form hooks may land in PowerShell here, so they're upgraded to exec form, which a Mac
+        runs too (see HookForms). Everything else in the file stays as it was."""
         with open(os.path.join(ROOT, "tests", "golden", "install_hooks_existing.json"), encoding="utf-8") as f:
             mac = json.load(f)
         self.write(mac)
-        self.assertIn("Nothing to change", run_install_hooks(self.home, "--config-dir", self.cfg))
-        self.assertEqual(self.read(), mac)
+        self.assertIn("Updated to the current form", run_install_hooks(self.home, "--config-dir", self.cfg))
+        s = self.read()
+        self.assertEqual({k: v for k, v in s.items() if k != "hooks"}, {k: v for k, v in mac.items() if k != "hooks"})
+        self.assertEqual(s["hooks"]["Stop"][0], mac["hooks"]["Stop"][0])               # the user's own hook
+        self.assertEqual(s["hooks"]["Stop"][1]["hooks"][0]["command"], "curl")
 
     @staticmethod
     def mac_hook():
